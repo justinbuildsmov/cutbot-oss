@@ -20,7 +20,7 @@ python -m cutbot take.mov -o take.cut.mp4
 flowchart LR
     IN["take.mov"] --> SIL["silencedetect: dead air"]
     SIL --> RUNS["split into speech runs"]
-    RUNS --> ASR["whisper.cpp per run, Phonon-2 word timings if installed"]
+    RUNS --> ASR["Phonon-2: every word with its timing"]
     ASR --> PLAN{"OPENAI_API_KEY set?"}
     PLAN -- yes --> AI["AI cut plan: last take wins, deliberate repeats stay"]
     PLAN -- no --> HEU["heuristic retake detection"]
@@ -48,15 +48,16 @@ flowchart TD
 1. **Dead air.** ffmpeg's `silencedetect` finds the pauses. Pauses longer than
    the pace threshold (0.45s by default) are cut, with a little padding left
    around the speech.
-2. **Speech runs.** The audio is split at finer pauses into "runs", and
-   [whisper.cpp](https://github.com/ggml-org/whisper.cpp) transcribes **each
-   run on its own**. If you transcribe the whole clip in one go, whisper
-   smooths two attempts at a line into one clean sentence and the retake
-   disappears from the transcript.
+2. **Speech runs.** The audio is split at finer pauses into "runs".
+   [Phonon-2](https://huggingface.co/FermionResearch/Phonon-2) transcribes the
+   whole clip once with a start and end time for every word, and each run gets
+   the words that start in it. Phonon writes what was actually said, false
+   starts and "um"s included, so a repeated line stays visible in the
+   transcript.
 3. **Retakes.** A heuristic (`cutbot/retakes.py`) marks a stretch of runs as an
    abandoned take when the speech right after it opens with nearly the same
    words. That covers false starts and full redos, and a line tried three times
-   keeps only the third. Stretches whisper couldn't make out are never cut.
+   keeps only the third. Runs with sound but no words heard are never cut.
 4. **Planning (optional AI).** With `OPENAI_API_KEY` set, an LLM gets the
    numbered runs plus the heuristic's suggestions and decides what to drop. It
    catches asides like "wait, let me redo that", keeps deliberate repetition,
@@ -86,8 +87,7 @@ Works, but less battle-tested:
 - `--sfx` sound effects (AI-planned). The sound files aren't included, see
   [cutbot/assets/sfx/README.md](cutbot/assets/sfx/README.md)
 - `--fillers`, which only cuts "um"/"uh" said on their own between pauses,
-  because whisper hides fillers that are inside a run
-- Phonon-2 transcription (optional, below)
+  because cutting one inside a run would clip the words around it
 
 **Experimental:**
 
@@ -104,29 +104,38 @@ Works, but less battle-tested:
   as a starting point.
 
 Known limits: the AI prompts are written for short vertical talking-head
-videos (Reels/TikTok/Shorts). The default whisper prompt is tuned for tech
-vocabulary. Music, stickers and aspect-ratio changes aren't supported. Long
+videos (Reels/TikTok/Shorts). Music, stickers and aspect-ratio changes aren't supported. Long
 inputs work, but every step is sequential and runs locally except the AI calls.
 
 ## Requirements
 
-- **Python 3.9+**, standard library only. There are no pip dependencies, so
-  there's no requirements file.
+- **Python 3.9+**, standard library only. CutBot itself has no pip
+  dependencies, so there's no requirements file. (The transcriber below is a
+  separate tool with its own Python.)
 - **ffmpeg and ffprobe** (`brew install ffmpeg`).
-- **whisper.cpp**, installed as `whisper-cli` (`brew install whisper-cpp`),
-  plus a ggml model. `ggml-base.en.bin` is the one this was tuned on:
+- **Phonon-2**, Fermion Research's speech model, run through its `fermion`
+  CLI. Install the CLI in its own environment (it needs Python 3.10+):
 
   ```sh
-  mkdir -p models
-  curl -L -o models/ggml-base.en.bin \
-    https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin
+  python3.12 -m venv ~/.fermion && ~/.fermion/bin/pip install fermion-research
+  # Apple silicon: add the MLX runtime, fermion's faster default there
+  ~/.fermion/bin/pip install mlx mlx-audio mlx-lm soundfile scipy zstandard
   ```
 
-  The engine looks for `models/ggml-base.en.bin` in this repo. To keep it
-  somewhere else, set `CUTBOT_WHISPER_MODEL=/path/to/model.bin` or pass
-  `--whisper-model`. If `whisper-cli` isn't on your PATH, set
-  `CUTBOT_WHISPER_CLI`. Without whisper the engine still runs, but it only
-  cuts dead air.
+  Then put `~/.fermion/bin` on your PATH or set
+  `CUTBOT_FERMION=~/.fermion/bin/fermion`. The model (`phonon-2`) downloads
+  from Hugging Face on first use; `fermion transcribe --download-only phonon-2`
+  fetches it ahead of time. `CUTBOT_FERMION_MODEL` or `--phonon-model` picks
+  another model name or a local model folder. CutBot stops with an error if
+  `fermion` isn't installed, since retakes, captions and the AI plan all need
+  the transcript.
+
+  Licenses: the `fermion` CLI is Apache 2.0. The Phonon-2 weights are
+  CC BY 4.0 (a quantized version of NVIDIA's
+  [Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3)),
+  which allows commercial use and asks for attribution to Fermion Research if
+  you redistribute the model. CutBot doesn't ship the weights; `fermion`
+  downloads them.
 - **macOS** for the native helpers: captions, face finding and graphics. The
   core cut (dead air, retakes, b-roll, sfx, look, loudness) is plain ffmpeg
   plus Python and should run anywhere those do. It has only been tested on
@@ -136,13 +145,6 @@ inputs work, but every step is sequential and runs locally except the AI calls.
   `cutbot/planner.py` (`DEFAULT_MODEL`). Override it with
   `CUTBOT_OPENAI_MODEL` or `--model`. Requests use the Responses API with
   `store: false`.
-- **Optional: Phonon-2** (Fermion Research's speech model, run through its
-  `fermion` CLI). If `fermion` is on your PATH (or `CUTBOT_FERMION` points at
-  it), the engine runs it once over the whole clip and uses its text and word
-  timings for each run. It's better at names and numbers, and captions get real
-  word timings. If it's missing or fails, whisper's text is used. Turn it off
-  with `--no-phonon`. Whisper still does the run splitting either way.
-  `CUTBOT_FERMION_MODEL` sets the model name or folder (default `phonon-2`).
 
 ### Building the native helpers (macOS)
 
@@ -215,14 +217,14 @@ print(res["kept"], res["drop"])
 cutbot/
   __main__.py      command line
   engine.py        analysis, cut decisions, edge check, rendering, captions, b-roll, sfx, graphics
-  retakes.py       speech runs, per-run whisper transcription, retake heuristic
+  retakes.py       Phonon-2 transcription, speech runs, retake heuristic
   planner.py       OpenAI prompts and calls (cut plan, b-roll, sfx, graphics, scene writing/checking)
   assets/
     graphics/      scene runtime, design rulebook, vision-check rubric, example scenes
     graphics3d/    three.js build (MIT) for experimental 3D scenes
     sfx/           sound library description (audio not included)
 native/            Swift sources for the macOS helpers (captions, faces, cards)
-models/            put whisper models here (git-ignored)
+models/            optional local Phonon model folders (git-ignored)
 ```
 
 ## License
