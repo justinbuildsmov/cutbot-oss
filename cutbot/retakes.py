@@ -2,10 +2,10 @@
 
     python -m cutbot.retakes CLIP.mov   print speech runs, transcripts, and what gets dropped
 
-Why not transcribe the whole clip once: whisper normalises disfluencies. Given
-two attempts at a line it emits one clean phrase, so the repeat is invisible in
-the transcript. Instead, split on the audio's own pauses, transcribe each
-speech run as its OWN input (whisper can't merge across inputs), and compare.
+Transcription is Phonon-2 (Fermion Research) through its `fermion` CLI, run once
+over the whole clip. It writes what was said, false starts and "um"s included,
+with a start and end time for every word. The audio's own pauses split the clip
+into speech runs, and each run's text is the words that start in it.
 
 A stretch of runs is an abandoned take when the speech right after it opens
 with (nearly) the same words. That covers false starts ("so the reason... so
@@ -16,37 +16,49 @@ This module is the no-AI path: its suggestions are used as-is with --no-ai, and
 passed to the AI planner as hints otherwise.
 
 Configuration (environment):
-  CUTBOT_WHISPER_CLI     whisper.cpp binary (default: whisper-cli on PATH)
-  CUTBOT_WHISPER_MODEL   ggml model file (default: models/ggml-base.en.bin in this repo)
-  CUTBOT_WHISPER_PROMPT  initial prompt that steers spelling of names (default: VOCAB below)
+  CUTBOT_FERMION         the `fermion` CLI (default: fermion on PATH; pip install fermion-research)
+  CUTBOT_FERMION_MODEL   model name or local folder (default: phonon-2, downloaded on first use)
 """
-import json, os, re, shutil, subprocess, sys, tempfile, wave
+import json, os, re, shutil, subprocess, sys, tempfile
 from difflib import SequenceMatcher
 
-_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-# Names whisper otherwise mishears ("clawed", "chat gbt"): a short initial prompt
-# steers its spelling without changing what it hears. Tuned for tech/AI talk;
-# override with CUTBOT_WHISPER_PROMPT for other subjects.
-VOCAB = os.environ.get("CUTBOT_WHISPER_PROMPT") or (
-    "Talking about AI and apps: Claude, Anthropic, ChatGPT, GPT-5, OpenAI, Gemini, Codex, "
-    "Cursor, Copilot, Midjourney, CapCut, iMessage, TikTok, Instagram, YouTube.")
-WHISPER_CLI = os.environ.get("CUTBOT_WHISPER_CLI") or "whisper-cli"
-MODEL = os.environ.get("CUTBOT_WHISPER_MODEL") or os.path.join(_ROOT, "models", "ggml-base.en.bin")
-THREADS = str(max(2, (os.cpu_count() or 4) // 2))
+FERMION = os.environ.get("CUTBOT_FERMION") or shutil.which("fermion") or ""
+_CACHED = os.path.expanduser("~/.cache/fermion/speech/FermionResearch__Phonon-2/model_phonon2_c4c_int6")
+MODEL = os.environ.get("CUTBOT_FERMION_MODEL") or (_CACHED if os.path.isfile(os.path.join(_CACHED, "config.json")) else "phonon-2")
+THREADS = os.environ.get("CUTBOT_THREADS") or str(max(2, (os.cpu_count() or 4) // 2))
 NOISE, MIN_GAP, PAD = "-30dB", 0.18, 0.04   # run splitting (finer than dead-air cutting)
 SIM = 0.6                 # word-level similarity for "same line"
 MAX_SPAN_WORDS = 45       # longest abandoned take considered
 MAX_SPAN_SECS = 25.0
 MAX_SKIP_WORDS = 4        # a short aside between takes ("wait", "ugh") goes too
 
-def whisper_problem():
-    """Why transcription can't run, or "" if whisper-cli and the model are both there."""
-    if not (shutil.which(WHISPER_CLI) or os.access(WHISPER_CLI, os.X_OK)):
-        return f"whisper-cli not found ({WHISPER_CLI!r}); install whisper.cpp or set CUTBOT_WHISPER_CLI"
-    if not os.path.isfile(MODEL):
-        return f"whisper model not found at {MODEL}; download ggml-base.en.bin or set CUTBOT_WHISPER_MODEL"
+class TranscriberMissing(RuntimeError):
+    """The `fermion` CLI isn't installed."""
+
+def transcriber_problem():
+    """Why transcription can't run, or "" if the `fermion` CLI is there."""
+    if not (FERMION and (shutil.which(FERMION) or os.access(FERMION, os.X_OK))):
+        return ("Phonon-2's `fermion` CLI not found; install it with `pip install fermion-research` "
+                "(Python 3.10+) or set CUTBOT_FERMION")
     return ""
+
+def transcribe(path):
+    """Every word said in the clip: [(text, start s, end s)], [] when nothing is said.
+    Raises TranscriberMissing when fermion isn't installed, RuntimeError when it fails."""
+    if problem := transcriber_problem(): raise TranscriberMissing(problem)
+    env = dict(os.environ, FERMION_QUIET_DEPRECATIONS="1")
+    with tempfile.TemporaryDirectory() as td:
+        wav = os.path.join(td, "a.wav")
+        subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", path, "-vn", "-ac", "1", "-ar", "16000",
+                        "-c:a", "pcm_s16le", wav], check=True, capture_output=True, timeout=120)
+        p = subprocess.run([FERMION, "transcribe", "--json", "--threads", THREADS, MODEL, wav],
+                           capture_output=True, text=True, timeout=1800, env=env)
+    try:
+        data = json.loads(p.stdout[p.stdout.index("{"):])
+    except ValueError:
+        raise RuntimeError(f"fermion failed (exit {p.returncode}): {(p.stderr or p.stdout)[-300:]}") from None
+    return [(w["text"].strip(), float(w["start"]), max(float(w["end"]), float(w["start"]) + 0.01))
+            for w in data.get("words") or [] if re.search(r"\w", w.get("text", ""))]
 
 def speech_runs(path, dur):
     p = subprocess.run(["ffmpeg","-hide_banner","-nostats","-i",path,"-vn",
@@ -62,36 +74,25 @@ def speech_runs(path, dur):
     if dur - cursor > 0.25: runs.append([cursor, dur])
     return [[max(0.0, a - PAD), min(dur, b + PAD)] for a, b in runs]
 
+def run_texts(runs, words):
+    """Each speech run's text from the clip's words. A word goes to the one run it starts
+    in (Phonon stretches a last word into the pause after it, so its end and middle can
+    fall outside), else the nearest run within 0.4s. A run with sound but no words heard
+    gets "" and is never cut as a retake (it's usually a word that couldn't be made out)."""
+    got = [[] for _ in runs]
+    for w, s, _e in words or []:
+        if not runs: break
+        dist = [0 if a - .15 <= s <= b else min(abs(s - a), abs(s - b)) for a, b in runs]
+        k = min(range(len(runs)), key=dist.__getitem__)
+        if dist[k] <= .4: got[k].append(w)
+    return [" ".join(ws) for ws in got]
+
 def transcribe_runs(path, runs):
-    """One whisper-cli call (model loads once) over every run as its own file."""
-    if not runs: return []
-    with tempfile.TemporaryDirectory() as td:
-        full = os.path.join(td, "full.wav")
-        subprocess.run(["ffmpeg","-y","-v","error","-i",path,"-vn","-ac","1","-ar","16000",
-                        "-c:a","pcm_s16le", full], check=True, capture_output=True)
-        with wave.open(full) as w:
-            rate, pcm = w.getframerate(), w.readframes(w.getnframes())
-        files = []
-        for i, (a, b) in enumerate(runs):
-            f = os.path.join(td, f"run{i:04d}.wav")
-            with wave.open(f, "wb") as o:
-                o.setnchannels(1); o.setsampwidth(2); o.setframerate(rate)
-                o.writeframes(pcm[int(a*rate)*2:int(b*rate)*2])
-            files.append(f)
-        cmd = [WHISPER_CLI,"-m",MODEL,"-np","-nt","-oj","--prompt",VOCAB,"-t",THREADS]
-        for f in files: cmd += ["-f", f]
-        subprocess.run(cmd, check=True, capture_output=True)
-        texts = []
-        for f in files:
-            try:
-                d = json.load(open(f + ".json"))
-                texts.append(" ".join(s["text"].strip() for s in d.get("transcription", [])))
-            except FileNotFoundError:
-                texts.append("")
-        return texts
+    """Per-run transcripts (one Phonon pass over the whole clip)."""
+    return run_texts(runs, transcribe(path)) if runs else []
 
 def norm(s):
-    # drop whisper annotations like "(mumbles)", "[BLANK_AUDIO]"
+    # drop bracketed annotations like "(mumbles)", "[BLANK_AUDIO]"
     s = re.sub(r"[\(\[][^)\]]*[\)\]]", " ", s.lower())
     return re.sub(r"[^a-z0-9' ]", "", s).split()
 

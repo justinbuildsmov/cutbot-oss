@@ -1,16 +1,16 @@
 """CutBot editing engine: a talking-head video in, an edited video out.
 
 Pipeline for one clip:
-  analyze()   silence detection (ffmpeg), speech runs + per-run transcripts
-              (whisper.cpp, or Phonon-2 via `fermion` when installed), and the
-              heuristic retake suggestions (retakes.py)
+  analyze()   silence detection (ffmpeg), speech runs, word-timed transcript
+              (Phonon-2 via the `fermion` CLI), and the heuristic retake
+              suggestions (retakes.py)
   decide()    which runs to drop, plus look/style: the AI planner (planner.py)
               when OPENAI_API_KEY is set, else the heuristic as-is
   render()    cut the kept ranges (edges snapped out of audible speech), then
               optionally b-roll, sound effects, graphics, captions, loudness and
               colour, in one ffmpeg pass
 
-Everything here shells out to ffmpeg/ffprobe, whisper-cli and (optionally) the
+Everything here shells out to ffmpeg/ffprobe, fermion and (optionally) the
 native macOS helpers in native/ (captions, faces, cards). Python stdlib only.
 """
 import array, concurrent.futures, hashlib, json, math, os, re, shutil, subprocess, sys, tempfile, time
@@ -149,16 +149,9 @@ def subtract(keeps, drops, min_len=0.3):
 
 # ---------- transcription ----------
 #
-# whisper.cpp (retakes.py) is the default: each speech run is transcribed as its
-# own input, which is what lets retakes show up at all. Phonon-2 (the `fermion`
-# CLI) is optional: when it's installed it's run once over the whole clip for
-# better names/numbers and real word timings, and each run's text is rebuilt
-# from its words. If it's missing or fails, whisper's text is used.
-
-FERMION = os.environ.get("CUTBOT_FERMION") or shutil.which("fermion")
-FERMION_MODEL = os.environ.get("CUTBOT_FERMION_MODEL") or next(
-    (p for p in (os.path.expanduser("~/.cache/fermion/speech/FermionResearch__Phonon-2/model_phonon2_c4c_int6"),)
-     if os.path.isfile(os.path.join(p, "config.json"))), "phonon-2")
+# Phonon-2 (the `fermion` CLI, retakes.transcribe) runs once over the whole clip
+# and gives every word with its timing. Each speech run's text is the words that
+# start in it; the planner, graphics and captions all read the same words.
 
 def tidy_words(ws):
     """Phonon glues numbers to the word before and splits them at the separator
@@ -176,63 +169,30 @@ def tidy_words(ws):
     return out
 
 def phonon_words(path):
-    """[[word, start, end]] in source seconds, or None (Phonon not installed or failed)."""
-    if not FERMION: return None
-    env = dict(os.environ, FERMION_QUIET_DEPRECATIONS="1")
-    with tempfile.TemporaryDirectory() as td:
-        wav = os.path.join(td, "a.wav")
-        try:
-            subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", path, "-vn", "-ac", "1", "-ar", "16000", wav],
-                           check=True, capture_output=True, timeout=120)
-            p = subprocess.run([FERMION, "transcribe", "--json", "--threads", CPU_THREADS, FERMION_MODEL, wav],
-                               capture_output=True, text=True, timeout=600, env=env)
-            data = json.loads(p.stdout[p.stdout.index("{"):])
-        except Exception as ex:
-            log(f"  phonon failed, using whisper only: {str(ex)[-200:]}"); return None
-    ws = [(w["text"].strip(), float(w["start"]), max(float(w["end"]), float(w["start"]) + 0.01))
-          for w in data.get("words", []) if re.search(r"\w", w.get("text", ""))]
-    return tidy_words(ws) or None
+    """[[word, start, end]] in source seconds ([] when nothing is said).
+    Raises CutBotError when fermion is missing or fails."""
+    try: return tidy_words(retakes.transcribe(path))
+    except retakes.TranscriberMissing as ex: raise CutBotError(str(ex)) from None
+    except Exception as ex: raise CutBotError(f"transcription failed: {str(ex)[-300:]}") from ex
 
-def phonon_texts(runs, whisper, words):
-    """Each speech run's text from Phonon's words. A word goes to the one run it starts
-    in (Phonon stretches a last word into the pause after it, so its end and middle
-    can fall outside), else the nearest run within 0.4s. A run Phonon heard nothing
-    in keeps whisper's text, so no take goes missing."""
-    got = [[] for _ in runs]
-    for w, s, e in words:
-        dist = [0 if a - .15 <= s <= b else min(abs(s - a), abs(s - b)) for a, b in runs]
-        k = min(range(len(runs)), key=dist.__getitem__)
-        if dist[k] <= .4: got[k].append(w)
-    return [" ".join(ws) if ws else wt for ws, wt in zip(got, whisper)]
-
-def analyze(src, use_phonon=True):
+def analyze(src):
     """Everything about a clip that doesn't depend on edit decisions."""
     if not has_audio(src):
         raise CutBotError(f"{os.path.basename(src)} has no audio track")
     speech, dur, sil = detect_speech(src)
-    problem = retakes.whisper_problem()
-    if problem:
-        log(f"  WARNING: {problem}. Cutting dead air only, no retakes.")
-        runs, texts, hint = [], [], []
-    else:
-        try:
-            runs, texts, hint = retakes.analyze(src, dur)
-        except Exception as ex:  # whisper broken: still do the dead-air cut
-            log(f"  WARNING: transcription failed, cutting dead air only: {ex}")
-            runs, texts, hint = [], [], []
-    words = phonon_words(src) if use_phonon else None
-    if words and runs:  # Phonon hears names and numbers better: the planner, graphics and captions read it
-        texts = phonon_texts(runs, texts, words)
-        hint = retakes.heuristic_drop(retakes.find_retakes(runs, texts))
+    words = phonon_words(src)
+    runs = retakes.speech_runs(src, dur)
+    texts = retakes.run_texts(runs, words)
+    hint = retakes.heuristic_drop(retakes.find_retakes(runs, texts))
     return {"src": src, "dur": dur, "speech": speech, "sil": sil, "runs": runs, "texts": texts, "hint": hint,
             "words": words}
 
 # ---------- deciding the cut ----------
 
 def unheard(text):
-    """Whisper wrote only a label ("[MUSIC PLAYING]", "[BLANK_AUDIO]", "(mumbles)")
-    for a stretch that has sound in it (real silence is already gone). It's
-    usually a word it couldn't make out, so it's never cut as a retake."""
+    """No words heard (or only a label like "[MUSIC PLAYING]") in a stretch that has
+    sound in it (real silence is already gone). It's usually a word that couldn't
+    be made out, so it's never cut as a retake."""
     return not re.sub(r"[\(\[][^)\]]*[\)\]]|[^\w]", "", text or "")
 
 def keep_unheard(drop, texts):
@@ -260,8 +220,8 @@ FILLERS = {"um", "umm", "uh", "uhh", "uhm", "erm", "er", "ah", "hmm", "mm"}
 
 def effective_drop(clip):
     """Runs cut from this edit: the planned drops, plus runs that are only "um"/"uh"
-    when the style asks for fillers to go. (Whisper hides fillers inside a run,
-    so only ones said on their own, between pauses, can be cut safely.)"""
+    when the style asks for fillers to go. (Only ones said on their own, between
+    pauses, can be cut safely: one inside a run would clip the words around it.)"""
     drop = set(clip["drop"])
     if planner.clean_style(clip.get("style"))["fillers"]:
         ums = {i for i, t in enumerate(clip["texts"]) if (w := retakes.norm(t)) and set(w) <= FILLERS}
@@ -507,8 +467,7 @@ def concat_videos(paths, out):
 # ---------- captions ----------
 #
 # 2-4 words at a time, drawn as transparent PNGs by the native `captions` tool
-# and overlaid by ffmpeg. With Phonon, captions use its real word timings;
-# otherwise each whisper run's words are spread across the run by length.
+# and overlaid by ffmpeg, timed by Phonon's word timings.
 
 # Phone apps cover the top ~11% and bottom ~28% of a vertical video (and a button
 # column on the right), so captions live between these, as a fraction of height.
@@ -553,19 +512,11 @@ def caption_y(face, position="auto", cap_h=0.07):
 def caption_chunks(clip, keeps):
     """[(text, start, end)] in output seconds."""
     drop, words = set(effective_drop(clip)), []
-    if clip.get("words"):  # Phonon: real timings; skip what was said in a dropped run
+    if clip.get("words"):  # skip what was said in a dropped run
         gone = [clip["runs"][k] for k in drop if k < len(clip["runs"])]
         ov = lambda a, b, spans: max((min(b, y) - max(a, x) for x, y in spans), default=0)
         words = [(w, a, b) for w, a, b in clip["words"]  # said mostly in a dropped take: it's gone
                  if not ((g := ov(a, b, gone)) > 0 and (g >= 0.4 * (b - a) or g >= ov(a, b, keeps)))]
-    for k, ((ra, rb), text) in enumerate([] if clip.get("words") else zip(clip["runs"], clip["texts"])):
-        ws = [w for w in re.sub(r"[\(\[][^)\]]*[\)\]]", " ", text).split() if re.search(r"\w", w)]
-        if k in drop or not ws: continue
-        a, b = ra + retakes.PAD, rb - retakes.PAD
-        total, t = sum(len(w) + 1 for w in ws), a
-        for w in ws:
-            d = (b - a) * (len(w) + 1) / total
-            words.append((w, t, t + d)); t += d
     spans, base = [], 0.0
     for ka, kb in keeps:
         spans.append((ka, kb, base)); base += kb - ka
@@ -1076,7 +1027,7 @@ def _extras(clip, instructions, cfg, use_ai, broll, wants_sfx, work):
             log("  sound effects need the AI planner; skipped")
     return [n for n in notes if n]
 
-def edit(src, out, cfg=None, instructions="", use_ai=True, style=None, broll=(), sfx=None, use_phonon=True):
+def edit(src, out, cfg=None, instructions="", use_ai=True, style=None, broll=(), sfx=None):
     """Edit one video file. style: explicit style options (pace, fillers, captions, graphics,
     loudness, caption_position) that override whatever the planner picks; None values are
     left to the planner. sfx: True/False to force sound effects, None to let the planner decide.
@@ -1086,7 +1037,7 @@ def edit(src, out, cfg=None, instructions="", use_ai=True, style=None, broll=(),
     t0 = time.time()
     src = os.path.abspath(src)
     log(f"analyzing {src}")
-    clip = analyze(src, use_phonon)
+    clip = analyze(src)
     log(f"  {len(clip['runs'])} speech runs, heuristic suggests dropping {clip['hint'] or 'none'}")
     drop, note, look, wants_sfx, st = decide(clip, instructions, cfg, use_ai, _apply(None, style))
     clip.update(drop=drop, note=note, look=look, style=_apply(st, style))
@@ -1101,7 +1052,7 @@ def edit(src, out, cfg=None, instructions="", use_ai=True, style=None, broll=(),
             "retakes": clip["retakes"], "drop": effective_drop(clip), "ai": use_ai, "notes": notes,
             "style": clip["style"], "secs": round(time.time() - t0, 1), "_clip": clip}
 
-def edit_combined(srcs, out, cfg=None, instructions="", use_ai=True, style=None, use_phonon=True):
+def edit_combined(srcs, out, cfg=None, instructions="", use_ai=True, style=None):
     """Edit several clips as one video, joined in the order given. With AI, retakes are
     found across clips (a line redone in the next clip drops the earlier take)."""
     cfg = cfg or load_config()
@@ -1110,7 +1061,7 @@ def edit_combined(srcs, out, cfg=None, instructions="", use_ai=True, style=None,
     clips = []
     for s in srcs:
         log(f"analyzing {s}")
-        clips.append(analyze(os.path.abspath(s), use_phonon))
+        clips.append(analyze(os.path.abspath(s)))
     runs, texts, raw, owner, t0_clip = [], [], [], [], 0.0
     for ci, c in enumerate(clips):
         runs += [[a + t0_clip, b + t0_clip] for a, b in c["runs"]]  # one shared timeline

@@ -14,9 +14,8 @@ EPILOG = """examples:
 environment:
   OPENAI_API_KEY         enables the AI planner (otherwise --no-ai is implied)
   CUTBOT_OPENAI_MODEL    model for planning (default %s)
-  CUTBOT_WHISPER_MODEL   whisper.cpp ggml model (default models/ggml-base.en.bin)
-  CUTBOT_WHISPER_CLI     whisper.cpp binary (default whisper-cli on PATH)
-  CUTBOT_FERMION         optional Phonon-2 `fermion` binary (auto-detected on PATH)
+  CUTBOT_FERMION         Phonon-2 `fermion` CLI (default fermion on PATH; pip install fermion-research)
+  CUTBOT_FERMION_MODEL   Phonon model name or local folder (default phonon-2)
   CUTBOT_BIN_DIR         where the native helpers are built (default native/bin)
   CUTBOT_SFX_DIR         folder with the sound effect .wav files (default cutbot/assets/sfx)
 """ % planner.DEFAULT_MODEL
@@ -45,14 +44,15 @@ def main(argv=None):
     tri(p, "sfx", "add sound effects (needs AI + sound files, see cutbot/assets/sfx)", "no sound effects")
     p.add_argument("--broll", action="append", default=[], metavar="FILE",
                    help="your own b-roll clip or photo to place over the video (repeatable; needs AI)")
-    p.add_argument("--no-phonon", action="store_true", help="don't use Phonon-2 even if `fermion` is installed")
-    p.add_argument("--whisper-model", help="path to a whisper.cpp ggml model")
+    p.add_argument("--phonon-model", help="Phonon model name or local model folder (default phonon-2)")
     p.add_argument("--dump", metavar="JSON", help="write runs, transcripts, drops and cut ranges to this file")
     p.add_argument("-q", "--quiet", action="store_true", help="only print the result")
     a = p.parse_args(argv)
 
     engine.VERBOSE = not a.quiet
-    if a.whisper_model: retakes.MODEL = os.path.abspath(os.path.expanduser(a.whisper_model))
+    if a.phonon_model:
+        m = os.path.expanduser(a.phonon_model)
+        retakes.MODEL = os.path.abspath(m) if os.path.exists(m) else a.phonon_model
     for f in a.inputs + a.broll:
         if not os.path.isfile(f): p.error(f"no such file: {f}")
     if len(a.inputs) > 1 and not a.combine and a.output:
@@ -65,25 +65,24 @@ def main(argv=None):
     if use_ai and not planner.enabled(cfg):
         engine.log("OPENAI_API_KEY not set: using the heuristic retake cut (same as --no-ai)")
         use_ai = False
-    if problem := retakes.whisper_problem():
-        engine.log(f"WARNING: {problem}")
+    if problem := retakes.transcriber_problem():
+        sys.exit(f"cutbot: {problem}")
     style = {"pace": a.pace, "captions": a.captions, "caption_position": a.caption_position,
              "fillers": a.fillers, "loudness": a.loudness, "graphics": a.graphics}
     style = {k: v for k, v in style.items() if v is not None}
-    phonon = not a.no_phonon
 
     def default_out(src):
         return os.path.splitext(src)[0] + ".cut.mp4"
     try:
         if a.combine and len(a.inputs) > 1:
             res = engine.edit_combined(a.inputs, a.output or default_out(a.inputs[0]), cfg, a.instructions,
-                                       use_ai, style, phonon)
+                                       use_ai, style)
             results = [res]
         else:
             results = []
             for src in a.inputs:
                 res = engine.edit(src, a.output or default_out(src), cfg, a.instructions, use_ai, style,
-                                  a.broll, a.sfx, phonon)
+                                  a.broll, a.sfx)
                 if a.dump:
                     engine.dump(res["_clip"], a.dump if len(a.inputs) == 1 else default_out(src) + ".json")
                 results.append(res)

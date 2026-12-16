@@ -1,6 +1,4 @@
-Put whisper.cpp models here (they are git-ignored). The default the engine looks
-for is `models/ggml-base.en.bin`; any other path works via `CUTBOT_WHISPER_MODEL`
-or `--whisper-model`.
-
-    curl -L -o models/ggml-base.en.bin \
-      https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin
+Optional: put a local Phonon model folder here (it is git-ignored) and point
+CutBot at it with `--phonon-model models/<folder>` or `CUTBOT_FERMION_MODEL`.
+By default the `fermion` CLI downloads `phonon-2` into its own cache on first
+use, so most setups need nothing here.
